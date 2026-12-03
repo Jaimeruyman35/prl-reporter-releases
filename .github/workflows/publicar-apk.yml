@@ -1,0 +1,92 @@
+# Publica automáticamente el APK nuevo de PRL Reporter.
+# Cada 30 minutos mira en Expo (EAS) el último build Android terminado del perfil "preview".
+# Si su versionCode es mayor que el último publicado aquí, lo descarga y crea una release nueva.
+# El botón de prlreporter.com apunta a releases/latest/download/prl-reporter.apk,
+# así que sirve la versión nueva sin tocar la web.
+#
+# Requiere el secreto EXPO_TOKEN (token de acceso de expo.dev).
+
+name: Publicar APK nuevo
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publicar-apk
+  cancel-in-progress: false
+
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Consultar el último APK en Expo
+        id: eas
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          mkdir -p /tmp/eas && cd /tmp/eas
+          echo '{"name":"prl-reporter-releases","version":"1.0.0","private":true}' > package.json
+          echo '{"expo":{"name":"PRL Reporter","slug":"prl-reporter","owner":"jaimeruyman35","extra":{"eas":{"projectId":"436bdf22-1ffe-488a-8b77-18ce06701f81"}}}}' > app.json
+          npx -y eas-cli@latest build:list --platform android --status finished --build-profile preview --limit 1 --json --non-interactive > build.json
+          node -e '
+            const fs = require("fs");
+            const b = (JSON.parse(fs.readFileSync("build.json", "utf8")) || [])[0] || {};
+            const url = (b.artifacts && (b.artifacts.applicationArchiveUrl || b.artifacts.buildUrl)) || "";
+            const code = /^\d+$/.test(String(b.appBuildVersion || "")) ? String(b.appBuildVersion) : "0";
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `code=${code}\nversion=${b.appVersion || ""}\nurl=${url}\n`);
+            console.log("Último build en Expo: versionCode", code, "versión", b.appVersion, url ? "(con APK)" : "(sin APK)");
+          '
+
+      - name: Ver la última versión publicada aquí
+        id: pub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          max=0
+          for t in $(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName'); do
+            n=$(gh release view "$t" --repo "$GITHUB_REPOSITORY" --json body --jq .body | grep -oE 'versionCode [0-9]+' | grep -oE '[0-9]+' | head -1)
+            if [ -n "$n" ] && [ "$n" -gt "$max" ]; then max=$n; fi
+          done
+          echo "max=$max" >> "$GITHUB_OUTPUT"
+          echo "Última versión publicada: versionCode $max"
+
+      - name: Publicar el APK si es más nuevo
+        if: steps.eas.outputs.url != '' && fromJSON(steps.eas.outputs.code) > fromJSON(steps.pub.outputs.max)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODE: ${{ steps.eas.outputs.code }}
+          VERSION: ${{ steps.eas.outputs.version }}
+          URL: ${{ steps.eas.outputs.url }}
+        run: |
+          curl -fsSL -o prl-reporter.apk "$URL"
+          # Comprobación básica: un APK es un ZIP de más de 1 MB
+          file prl-reporter.apk | grep -qi zip
+          [ "$(stat -c %s prl-reporter.apk)" -gt 1000000 ]
+          gh release create "v${VERSION}-b${CODE}" prl-reporter.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "PRL Reporter ${VERSION} (Android)" \
+            --notes "App Android de PRL Reporter. Versión ${VERSION} (versionCode ${CODE}).
+
+          Instalación: descarga prl-reporter.apk en el móvil, ábrelo y, si Android lo pide, permite instalar apps de este origen.
+
+          Más información: https://prlreporter.com" \
+            --latest
+          # Actualiza el README (también mantiene el repositorio activo para que GitHub no pare el proceso)
+          printf '# PRL Reporter - Descargas Android\n\nÚltima versión: **%s** (versionCode %s), publicada el %s.\n\nDescarga directa: https://github.com/%s/releases/latest/download/prl-reporter.apk\n\nMás información: https://prlreporter.com\n' \
+            "$VERSION" "$CODE" "$(date -u +%Y-%m-%d)" "$GITHUB_REPOSITORY" > README.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git commit -m "Publicada versión ${VERSION} (versionCode ${CODE})" || true
+          git push || true
