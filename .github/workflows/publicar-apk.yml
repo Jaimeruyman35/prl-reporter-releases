@@ -70,9 +70,9 @@ jobs:
           URL: ${{ steps.eas.outputs.url }}
         run: |
           curl -fsSL -o prl-reporter.apk "$URL"
-          # Comprobación básica: un APK es un ZIP de más de 1 MB
-          file prl-reporter.apk | grep -qi zip
-          [ "$(stat -c %s prl-reporter.apk)" -gt 1000000 ]
+          # Comprobación básica: un APK empieza por la firma ZIP "PK" y pesa más de 1 MB
+          [ "$(head -c 2 prl-reporter.apk)" = "PK" ] || { echo "El archivo descargado no es un APK"; exit 1; }
+          [ "$(stat -c %s prl-reporter.apk)" -gt 1000000 ] || { echo "El APK descargado es demasiado pequeño"; exit 1; }
           gh release create "v${VERSION}-b${CODE}" prl-reporter.apk \
             --repo "$GITHUB_REPOSITORY" \
             --title "PRL Reporter ${VERSION} (Android)" \
